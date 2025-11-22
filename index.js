@@ -1,165 +1,144 @@
 const express = require("express");
-const sqlite3 = require("sqlite3");
-const { open } = require("sqlite");
-const path = require("path");
+const Database = require("better-sqlite3");
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
+const path = require("path");
 
 const app = express();
 app.use(express.json());
 
+// ---------------------- Database Setup -----------------------
 const dbPath = path.join(__dirname, "hrms.db");
-let db = null;
+const db = new Database(dbPath);
 
-// ----------------------- INITIALIZE DB -----------------------
-const initializeDBAndServer = async () => {
-  try {
-    db = await open({ filename: dbPath, driver: sqlite3.Database });
+// Create tables if not exists
+db.exec(`
+CREATE TABLE IF NOT EXISTS users (
+  user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT,
+  email TEXT UNIQUE,
+  password TEXT
+);
 
-    await db.exec(`
-      CREATE TABLE IF NOT EXISTS users (
-        user_id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT,
-        email TEXT UNIQUE,
-        password TEXT
-      );
+CREATE TABLE IF NOT EXISTS teams (
+  team_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  team_name TEXT UNIQUE
+);
 
-      CREATE TABLE IF NOT EXISTS teams (
-        team_id INTEGER PRIMARY KEY AUTOINCREMENT,
-        team_name TEXT UNIQUE
-      );
+CREATE TABLE IF NOT EXISTS employee_team (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER,
+  team_id INTEGER,
+  FOREIGN KEY (user_id) REFERENCES users(user_id),
+  FOREIGN KEY (team_id) REFERENCES teams(team_id)
+);
+`);
 
-      CREATE TABLE IF NOT EXISTS employee_team (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
-        team_id INTEGER,
-        FOREIGN KEY (user_id) REFERENCES users(user_id),
-        FOREIGN KEY (team_id) REFERENCES teams(team_id)
-      );
-    `);
+app.listen(3000, () =>
+  console.log("🚀 Server running at http://localhost:3000")
+);
 
-    app.listen(3000, () =>
-      console.log("✔ Server running at http://localhost:3000/")
-    );
-  } catch (e) {
-    console.log(`DB Error: ${e.message}`);
-    process.exit(1);
-  }
-};
-
-initializeDBAndServer();
-
-// ---------------------- AUTH MIDDLEWARE ----------------------
+// ---------------------- Middleware ----------------------------
 const authenticateToken = (req, res, next) => {
   const authHeader = req.headers["authorization"];
-  let jwtToken;
+  let token = authHeader?.split(" ")[1];
 
-  if (authHeader !== undefined) jwtToken = authHeader.split(" ")[1];
+  if (!token) return res.status(401).send("Invalid JWT Token");
 
-  if (jwtToken === undefined) {
-    res.status(401).send("Invalid JWT Token");
-  } else {
-    jwt.verify(jwtToken, "HRMS_SECRET_KEY", (error, payload) => {
-      if (error) {
-        res.status(401).send("Invalid JWT Token");
-      } else {
-        req.userId = payload.userId;
-        next();
-      }
-    });
-  }
+  jwt.verify(token, "HRMS_SECRET_KEY", (error, payload) => {
+    if (error) return res.status(401).send("Invalid JWT Token");
+    req.userId = payload.userId;
+    next();
+  });
 };
 
-// ------------------------- REGISTER -------------------------
+// ---------------------- Register ------------------------------
 app.post("/register", async (req, res) => {
   const { name, email, password } = req.body;
 
-  const checkUserQuery = `SELECT * FROM users WHERE email = ?`;
-  const existingUser = await db.get(checkUserQuery, [email]);
+  const existingUser = db
+    .prepare(`SELECT * FROM users WHERE email = ?`)
+    .get(email);
 
-  if (existingUser) {
-    res.status(400).send("User already exists");
-  } else if (password.length < 6) {
-    res.status(400).send("Password too short");
-  } else {
-    const hashedPassword = await bcrypt.hash(password, 10);
-    await db.run(
-      `INSERT INTO users (name, email, password) VALUES (?, ?, ?)`,
-      [name, email, hashedPassword]
-    );
-    res.send("User registered successfully");
-  }
+  if (existingUser) return res.status(400).send("User already exists");
+  if (password.length < 6) return res.status(400).send("Password too short");
+
+  const hashedPassword = await bcrypt.hash(password, 10);
+
+  db.prepare(
+    `INSERT INTO users (name, email, password) VALUES (?, ?, ?)`
+  ).run(name, email, hashedPassword);
+
+  res.send("User registered successfully");
 });
 
-// ------------------------- LOGIN -------------------------
+// ---------------------- Login ------------------------------
 app.post("/login", async (req, res) => {
   const { email, password } = req.body;
 
-  const userQuery = `SELECT * FROM users WHERE email = ?`;
-  const user = await db.get(userQuery, [email]);
+  const user = db.prepare(`SELECT * FROM users WHERE email = ?`).get(email);
 
-  if (!user) {
-    res.status(400).send("Invalid user");
-  } else {
-    const isPasswordCorrect = await bcrypt.compare(password, user.password);
-    if (!isPasswordCorrect) {
-      res.status(400).send("Invalid password");
-    } else {
-      const payload = { userId: user.user_id };
-      const token = jwt.sign(payload, "HRMS_SECRET_KEY");
-      res.send({ jwtToken: token });
-    }
-  }
+  if (!user) return res.status(400).send("Invalid user");
+
+  const isMatch = await bcrypt.compare(password, user.password);
+  if (!isMatch) return res.status(400).send("Invalid password");
+
+  const token = jwt.sign({ userId: user.user_id }, "HRMS_SECRET_KEY");
+  res.send({ jwtToken: token });
 });
 
-// ------------------------ CREATE TEAM ------------------------
-app.post("/teams", authenticateToken, async (req, res) => {
+// ---------------------- Create Team ------------------------
+app.post("/teams", authenticateToken, (req, res) => {
   const { teamName } = req.body;
 
   try {
-    await db.run(`INSERT INTO teams (team_name) VALUES (?)`, [teamName]);
+    db.prepare(`INSERT INTO teams (team_name) VALUES (?)`).run(teamName);
     res.send("Team created successfully");
   } catch {
     res.status(400).send("Team already exists");
   }
 });
 
-// ------------------------ GET TEAMS ------------------------
-app.get("/teams", authenticateToken, async (req, res) => {
-  const teams = await db.all(`SELECT * FROM teams`);
+// ---------------------- Get Teams --------------------------
+app.get("/teams", authenticateToken, (req, res) => {
+  const teams = db.prepare(`SELECT * FROM teams`).all();
   res.send(teams);
 });
 
-// ------------------------ GET EMPLOYEES ------------------------
-app.get("/employees", authenticateToken, async (req, res) => {
-  const users = await db.all(`SELECT user_id, name, email FROM users`);
-  res.send(users);
+// ---------------------- Get Employees ----------------------
+app.get("/employees", authenticateToken, (req, res) => {
+  const employees = db
+    .prepare(`SELECT user_id, name, email FROM users`)
+    .all();
+  res.send(employees);
 });
 
-// ------------------------ ASSIGN EMPLOYEE TO TEAM ------------------------
-app.post("/assign", authenticateToken, async (req, res) => {
+// ---------------------- Assign Employee --------------------
+app.post("/assign", authenticateToken, (req, res) => {
   const { userId, teamId } = req.body;
 
-  await db.run(
-    `INSERT INTO employee_team (user_id, team_id) VALUES (?, ?)`,
-    [userId, teamId]
-  );
+  db.prepare(
+    `INSERT INTO employee_team (user_id, team_id) VALUES (?, ?)`
+  ).run(userId, teamId);
 
   res.send("Employee assigned to team");
 });
 
-// ------------------------ GET TEAM MEMBERS ------------------------
-app.get("/teams/:teamId/employees", authenticateToken, async (req, res) => {
+// ---------------------- Get Team Employees -----------------
+app.get("/teams/:teamId/employees", authenticateToken, (req, res) => {
   const { teamId } = req.params;
 
-  const query = `
+  const employees = db
+    .prepare(
+      `
     SELECT users.user_id, users.name, users.email
     FROM users
     JOIN employee_team ON users.user_id = employee_team.user_id
     WHERE employee_team.team_id = ?
-  `;
+  `
+    )
+    .all(teamId);
 
-  const employees = await db.all(query, [teamId]);
   res.send(employees);
 });
 
